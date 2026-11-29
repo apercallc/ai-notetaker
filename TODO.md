@@ -16,6 +16,11 @@
 - [ ] Add an index for desktop meeting metadata so a status snapshot does not
       scan every meeting directory. The current compact snapshot still reads
       metadata across the archive to count pending work and find recoveries.
+      Progress 2026-11-29: `scan_meetings` now keeps a stat-keyed cache of
+      parsed `meta.json` (modification time, size, and inode on Unix), shared
+      across store clones. Repeat snapshots cost one `stat` per meeting instead
+      of a read and parse; changed, corrupt, and deleted meetings are rescanned.
+      Still open: a persisted index that avoids listing every directory.
 - [x] Stream extension migration records in recency order, keeping one full
       meeting at a time and stopping at the desktop import size/count limits.
       Audio manifest metadata is reserved before selecting note records.

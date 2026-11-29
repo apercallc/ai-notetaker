@@ -261,13 +261,82 @@ pub fn io_error_code(error: &std::io::Error) -> crate::native_messaging::ErrorCo
 #[derive(Debug, Clone)]
 pub struct MeetingStore {
     root: PathBuf,
+    /// Parsed `meta.json` per meeting directory, keyed by the file's identity
+    /// at read time. The status snapshot scans the archive every few seconds;
+    /// a `stat` per meeting is far cheaper than reading and parsing each file.
+    /// Shared between clones so every task benefits from the same cache.
+    meta_cache: Arc<Mutex<HashMap<PathBuf, CachedMeta>>>,
+}
+
+/// File identity used to decide whether a cached `meta.json` is still current.
+/// Meta is always replaced with an atomic rename, so any write changes the
+/// modification time and (on Unix) the inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MetaStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl MetaStamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(metadata),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedMeta {
+    stamp: MetaStamp,
+    meta: MeetingMeta,
 }
 
 impl MeetingStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let root = root.into();
         fs::create_dir_all(root.join("meetings"))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            meta_cache: Arc::default(),
+        })
+    }
+
+    /// Reads one meeting's `meta.json`, reusing the cached parse when the file
+    /// has not changed since it was last read. Without a modification time the
+    /// cache cannot prove freshness, so it always rereads.
+    fn read_meta_cached(
+        &self,
+        dir: &Path,
+        meta_path: &Path,
+        seen: &mut HashMap<PathBuf, CachedMeta>,
+        cache: &HashMap<PathBuf, CachedMeta>,
+    ) -> std::io::Result<Result<MeetingMeta, serde_json::Error>> {
+        let stamp = MetaStamp::of(&fs::metadata(meta_path)?);
+        if stamp.modified.is_some() {
+            if let Some(hit) = cache.get(dir).filter(|hit| hit.stamp == stamp) {
+                seen.insert(dir.to_path_buf(), hit.clone());
+                return Ok(Ok(hit.meta.clone()));
+            }
+        }
+        let bytes = fs::read(meta_path)?;
+        let parsed = serde_json::from_slice::<MeetingMeta>(&bytes);
+        // The stamp taken before the read may predate a concurrent rename; it
+        // then mismatches on the next scan and the file is simply reread.
+        if let (Ok(meta), Some(_)) = (&parsed, stamp.modified) {
+            seen.insert(
+                dir.to_path_buf(),
+                CachedMeta {
+                    stamp,
+                    meta: meta.clone(),
+                },
+            );
+        }
+        Ok(parsed)
     }
 
     fn meeting_dir(&self, id: Uuid) -> PathBuf {
@@ -1348,6 +1417,13 @@ impl MeetingStore {
         if !meetings_dir.exists() {
             return Ok(scan);
         }
+        let cache = std::mem::take(
+            &mut *self
+                .meta_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut seen = HashMap::with_capacity(cache.len());
         for entry in fs::read_dir(&meetings_dir)? {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -1365,8 +1441,8 @@ impl MeetingStore {
                 .and_then(|name| name.to_str())
                 .and_then(|name| Uuid::parse_str(name).ok());
             let meta_path = dir.join("meta.json");
-            let failure = match fs::read(&meta_path) {
-                Ok(bytes) => match serde_json::from_slice::<MeetingMeta>(&bytes) {
+            let failure = match self.read_meta_cached(&dir, &meta_path, &mut seen, &cache) {
+                Ok(parsed) => match parsed {
                     Ok(meta) => {
                         scan.readable.push(meta);
                         continue;
@@ -1391,6 +1467,12 @@ impl MeetingStore {
                 reason: failure,
             });
         }
+        // Only directories seen in this scan stay cached, so deleted meetings
+        // do not accumulate.
+        *self
+            .meta_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seen;
         scan.readable.sort_by_key(|meta| meta.started_at);
         scan.unreadable.sort_by(|a, b| a.dir.cmp(&b.dir));
         Ok(scan)
@@ -2845,6 +2927,38 @@ mod tests {
             StorageError::NotFound(Uuid::new_v4()).error_code(),
             ErrorCode::StorageError
         );
+    }
+
+    #[test]
+    fn repeated_scans_reflect_meta_changes_corruption_and_deletion() {
+        let (dir, store) = temp_store();
+        let id = Uuid::new_v4();
+        store.create_meeting(id, Utc::now()).unwrap();
+        let scan = store.scan_meetings().unwrap();
+        assert_eq!(scan.readable[0].title, None);
+
+        // A write through a clone (as the pipeline task does) is seen by the
+        // next scan, not served from the cache.
+        store.clone().set_title(id, "Planning").unwrap();
+        let scan = store.scan_meetings().unwrap();
+        assert_eq!(scan.readable[0].title.as_deref(), Some("Planning"));
+
+        // An external edit that corrupts the file is reported, not hidden.
+        let meta_path = dir
+            .path()
+            .join("meetings")
+            .join(id.to_string())
+            .join("meta.json");
+        fs::write(&meta_path, b"{ not json").unwrap();
+        let scan = store.scan_meetings().unwrap();
+        assert!(scan.readable.is_empty());
+        assert_eq!(scan.unreadable.len(), 1);
+
+        // A deleted meeting leaves both the scan and the cache.
+        fs::remove_dir_all(meta_path.parent().unwrap()).unwrap();
+        let scan = store.scan_meetings().unwrap();
+        assert!(scan.readable.is_empty() && scan.unreadable.is_empty());
+        assert!(store.meta_cache.lock().unwrap().is_empty());
     }
 
     #[test]
